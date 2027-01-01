@@ -1,7 +1,7 @@
 import asyncio
 import base64
 import json
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from datetime import datetime
 from typing import Final
 
@@ -14,6 +14,7 @@ from respx import MockRouter
 import litellm
 from litellm import interactions
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.utils import Rules, function_setup
 
 _JSON_OBJECT: Final = TypeAdapter(dict[str, JsonValue])
 
@@ -1175,3 +1176,199 @@ async def test_an_agent_only_vertex_deep_research_interaction_is_billed_under_th
         f"vertex_ai/{_DEEP_RESEARCH_AGENT}"
     )
     assert recorder.cost.response_cost == pytest.approx(_deep_research_cost_from_the_vertex_row())
+
+
+_UPLIFTED_VERTEX_MODEL: Final = "gemini-4-neon"
+_UPLIFTED_VERTEX_USAGE: Final = {"total_input_tokens": 1000, "total_output_tokens": 1000, "total_tokens": 2000}
+
+
+async def _create_through_the_sdk(deployment_params: Mapping[str, str]) -> None:
+    await interactions.acreate(input="hi", **deployment_params)
+
+
+async def _create_through_a_router_with_the_proxy_logging_object(deployment_params: Mapping[str, str]) -> None:
+    router: Final = litellm.Router(
+        num_retries=0, model_list=[{"model_name": "neon", "litellm_params": dict(deployment_params)}]
+    )
+    logging_obj, request = function_setup(
+        "acreate_interaction",
+        Rules(),
+        datetime(2027, 1, 1),
+        model="neon",
+        input="hi",
+        custom_llm_provider="vertex_ai",
+        litellm_call_id="neon-call",
+    )
+    await router.acreate_interaction(**{**request, "litellm_logging_obj": logging_obj})
+
+
+@pytest.mark.parametrize(
+    ("create", "location_params"),
+    [
+        (_create_through_a_router_with_the_proxy_logging_object, {"vertex_location": "global"}),
+        (_create_through_a_router_with_the_proxy_logging_object, {}),
+        (_create_through_the_sdk, {}),
+    ],
+    ids=["router-explicit-global", "router-default-location", "sdk-default-location"],
+)
+@pytest.mark.asyncio
+async def test_a_vertex_interaction_sent_to_the_global_endpoint_is_billed_without_the_regional_uplift(
+    respx_mock: MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    create: Callable[[Mapping[str, str]], Awaitable[None]],
+    location_params: Mapping[str, str],
+) -> None:
+    recorder: Final = _CostRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setenv("VERTEXAI_LOCATION", "us-central1")
+    route: Final = respx_mock.post(_DEEP_RESEARCH_URL).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "interaction-neon",
+                "object": "interaction",
+                "model": _UPLIFTED_VERTEX_MODEL,
+                "status": "completed",
+                "usage": _UPLIFTED_VERTEX_USAGE,
+            },
+        )
+    )
+    credentials: Final = {
+        "type": "authorized_user",
+        "client_id": "dr-client",
+        "client_secret": "dr-secret",
+        "refresh_token": "dr-refresh-token",
+    }
+
+    with responses.RequestsMock(assert_all_requests_are_fired=False) as google_oauth:
+        google_oauth.post(
+            "https://oauth2.googleapis.com/token",
+            json={"access_token": "dr-token", "expires_in": 3600, "token_type": "Bearer"},
+        )
+        await create(
+            {
+                "model": f"vertex_ai/{_UPLIFTED_VERTEX_MODEL}",
+                "vertex_project": "dr-project",
+                "vertex_credentials": json.dumps(credentials),
+                **location_params,
+            }
+        )
+        await asyncio.wait_for(recorder.logged.wait(), timeout=10)
+
+    row: Final = litellm.model_cost[f"vertex_ai/{_UPLIFTED_VERTEX_MODEL}"]
+    assert route.called
+    assert row["regional_endpoint_uplift_multiplier"] > 1, "the row no longer distinguishes regional from global"
+    assert recorder.cost is not None
+    assert recorder.cost.response_cost == pytest.approx(
+        1000 * row["input_cost_per_token"] + 1000 * row["output_cost_per_token"]
+    )
+
+
+_NEON_URL: Final = "https://aiplatform.googleapis.com/v1beta1/projects/tier-project/locations/global/interactions"
+_NEON_USAGE: Final = {
+    "total_input_tokens": 1000,
+    "total_cached_tokens": 400,
+    "total_output_tokens": 300,
+    "total_thought_tokens": 100,
+    "total_tokens": 1400,
+}
+
+
+def _neon_standard_cost() -> float:
+    row: Final = litellm.model_cost["vertex_ai/gemini-4-neon"]
+    return (
+        (1000 - 400) * row["input_cost_per_token"]
+        + 400 * row["cache_read_input_token_cost"]
+        + (300 + 100) * row["output_cost_per_token"]
+    )
+
+
+async def _billed_neon_interaction(
+    respx_mock: MockRouter, monkeypatch: pytest.MonkeyPatch, request_tier: Mapping[str, object], served_tier: str | None
+) -> tuple[Mapping[str, object], object, _LoggedCost]:
+    recorder: Final = _CostRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    served: Final = {} if served_tier is None else {"service_tier": served_tier}
+    route: Final = respx_mock.post(_NEON_URL).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "interaction-tier",
+                "object": "interaction",
+                "model": "gemini-4-neon",
+                "status": "completed",
+                "usage": _NEON_USAGE,
+                **served,
+            },
+        )
+    )
+    credentials: Final = {
+        "type": "authorized_user",
+        "client_id": "tier-client",
+        "client_secret": "tier-secret",
+        "refresh_token": "tier-refresh-token",
+    }
+    with responses.RequestsMock(assert_all_requests_are_fired=False) as google_oauth:
+        google_oauth.post(
+            "https://oauth2.googleapis.com/token",
+            json={"access_token": "tier-token", "expires_in": 3600, "token_type": "Bearer"},
+        )
+        response: Final = await interactions.acreate(
+            model="vertex_ai/gemini-4-neon",
+            input="Summarize the attached report.",
+            background=True,
+            store=True,
+            vertex_project="tier-project",
+            vertex_location="global",
+            vertex_credentials=json.dumps(credentials),
+            **request_tier,
+        )
+        await asyncio.wait_for(recorder.logged.wait(), timeout=10)
+    assert recorder.cost is not None
+    return _JSON_OBJECT.validate_python(json.loads(route.calls.last.request.content)), response, recorder.cost
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
+@pytest.mark.asyncio
+async def test_a_vertex_interaction_sends_the_requested_service_tier_and_returns_the_one_google_served(
+    respx_mock: MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sent, response, _ = await _billed_neon_interaction(
+        respx_mock, monkeypatch, {"service_tier": "deferred"}, served_tier="deferred"
+    )
+
+    assert sent == {
+        "model": "gemini-4-neon",
+        "input": "Summarize the attached report.",
+        "background": True,
+        "store": True,
+        "service_tier": "deferred",
+    }
+    assert getattr(response, "service_tier") == "deferred"
+
+
+@pytest.mark.parametrize(
+    ("request_tier", "served_tier", "share_of_standard"),
+    [
+        pytest.param({"service_tier": "deferred"}, "deferred", 0.5, id="deferred-requested-and-served"),
+        pytest.param({"extra_body": {"service_tier": "deferred"}}, "deferred", 0.5, id="deferred-via-extra-body"),
+        pytest.param({"service_tier": "deferred"}, None, 0.5, id="deferred-requested-no-echo"),
+        pytest.param({"service_tier": "standard"}, "standard", 1.0, id="standard"),
+        pytest.param({}, None, 1.0, id="no-tier"),
+        pytest.param({"service_tier": "deferred"}, "standard", 1.0, id="google-served-standard"),
+    ],
+)
+@pytest.mark.usefixtures("local_model_cost_map")
+@pytest.mark.asyncio
+async def test_a_deferred_vertex_interaction_bills_half_the_standard_rate_cached_reads_included(
+    respx_mock: MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    request_tier: Mapping[str, object],
+    served_tier: str | None,
+    share_of_standard: float,
+) -> None:
+    _, _, cost = await _billed_neon_interaction(respx_mock, monkeypatch, request_tier, served_tier)
+
+    assert cost.response_cost == pytest.approx(_neon_standard_cost() * share_of_standard)
